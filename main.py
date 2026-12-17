@@ -52,8 +52,12 @@ LAPS = 4
 BUY_SLIPPAGE_BPS = 300
 SELL_SLIPPAGE_BPS = 2000
 
-hist = {}                   # symbol -> {"h": [], "l": [], "c": [], "g": avg gain, "d": avg loss, "rsi": last}
-entries = {}                # symbol -> (entry close, seq decided)
+# symbol -> its bars so far: highs "h", lows "l", closes "c" (floats of the raw integer prices), and
+# Wilder's running average gain "g" and loss "d" behind its latest RSI "rsi" (None for the first 14 bars)
+hist = {}
+# symbol -> (close the buy was decided on, seq of that batch): the dip positions the bot means to hold
+entries = {}
+# equity peak (seatbelt), seatbelt fired, laps started, symbol of the lap in flight
 st = {"peak": 0, "done": False, "laps": 0, "lap": None}
 
 
@@ -84,6 +88,7 @@ def track(bar):
 
 
 def lower_band(h):
+    """The lower Bollinger band of the last BAND_BARS typical prices, or None with fewer bars."""
     if len(h["c"]) < BAND_BARS:
         return None
     tp = [(h["h"][i] + h["l"][i] + h["c"][i]) / 3.0 for i in range(-BAND_BARS, 0)]
@@ -93,10 +98,16 @@ def lower_band(h):
 
 
 def sell(state, s):
+    """A sell of the whole position in s, or None when nothing is held."""
     held = state.positions.get(s)
     if held is None or held.qty <= 0:
         return None
     return {"side": "sell", "symbol": s, "qty": held.qty, "max_slippage_bps": SELL_SLIPPAGE_BPS}
+
+
+def sell_all(state, syms):
+    """Every held position sold, in universe order."""
+    return [o for o in (sell(state, s) for s in syms) if o]
 
 
 def laps(state, orders):
@@ -128,11 +139,11 @@ def on_batch(state, batch):
         return []
     syms = [s["symbol"] for s in state.hello["symbols"]]
     st["peak"] = max(st["peak"], state.equity)
-    if st["done"]:
-        return [o for o in (sell(state, s) for s in syms) if o]
+    if st["done"]:                                    # seatbelt fired: stay flat (re-send refused sells)
+        return sell_all(state, syms)
     if state.equity < st["peak"] * (1 - SEATBELT):
         st["done"] = True
-        return [o for o in (sell(state, s) for s in syms) if o]
+        return sell_all(state, syms)
 
     orders = []
     if st["laps"] < LAPS or st["lap"] is not None:
@@ -168,8 +179,9 @@ def on_batch(state, batch):
     late = LAST_ENTRY_HOUR < hour <= WINDOW_HOURS
     if late:
         return orders
+    # entries: a sell's proceeds land only at the next open, so buys spend today's cash alone
     cash = state.cash
-    slice_ = state.equity // SLOTS
+    stake = state.equity // SLOTS
     floor = int(state.hello["fees"]["min_notional_quote_units"])
     for s in syms:
         if s in entries or s in selling or state.close(s) is None:
@@ -180,7 +192,7 @@ def on_batch(state, batch):
         band = lower_band(h)
         if band is None or h["c"][-1] >= band:
             continue
-        amount = min(slice_, cash * 995 // 1000)
+        amount = min(stake, cash * 995 // 1000)       # 0.5% of cash kept back for fees and impact
         if amount < floor:
             break
         orders.append({"side": "buy", "symbol": s, "notional_quote_units": amount,
